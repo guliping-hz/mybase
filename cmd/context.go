@@ -2,10 +2,11 @@ package cmd
 
 import (
 	"fmt"
-	"github.com/guliping-hz/mybase/net2"
-	"google.golang.org/protobuf/proto"
 	"math"
 	"reflect"
+
+	"github.com/guliping-hz/mybase/net2"
+	"google.golang.org/protobuf/proto"
 )
 
 type Handler func() bool
@@ -112,24 +113,27 @@ func (c *Context) BackWait0() bool {
 	return c.SendPackMsg(c.Head)
 }
 
-func (c *Context) SendRet(cmd interface{}, ret int32) bool {
+func (c *Context) SendRet(cmd any, ret int32) bool {
 	return c.SendPackMsg(&PackMsg{Cmd: int32(reflect.ValueOf(cmd).Int()), Ret: ret})
 }
 
-func (c *Context) SendTip(cmd interface{}, ret int32, tip string) bool {
+func (c *Context) SendTip(cmd any, ret int32, tip string) bool {
 	return c.SendPackMsg(&PackMsg{Cmd: int32(reflect.ValueOf(cmd).Int()), Ret: ret, Tip: tip})
 }
 
-func (c *Context) SendData(cmd interface{}, data proto.Message) bool {
+func (c *Context) SendData(cmd any, data proto.Message) bool {
 	return c.SendPackMsg(PackData(cmd, data))
 }
 
 func (c *Context) SendPackMsg(head *PackMsg) bool {
 	c.Abort() //中止
 
-	SendToClient(c.Conn, head, head.Cmd)
+	return SendToClient(c.Conn, head, head.Cmd)
+}
 
-	return true //返回成功消息
+func (c *Context) NotifyData(cmd any, data proto.Message) bool {
+	head := PackData(cmd, data)
+	return SendToClient(c.Conn, head, head.Cmd)
 }
 
 // 线程安全版本
