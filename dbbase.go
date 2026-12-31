@@ -44,7 +44,16 @@ if current == 1 or redis.call("PTTL", KEYS[1]) < 0 then
 end
 return current
 `)
-	redisReleaseFireWallScript = redis.NewScript(`
+	redisAcquireConcurrentScript = redis.NewScript(`
+local current = tonumber(redis.call("GET", KEYS[1]) or "0")
+if current >= tonumber(ARGV[1]) then
+    return 0
+end
+redis.call("INCR", KEYS[1])
+redis.call("PEXPIRE", KEYS[1], ARGV[2])
+return 1
+`)
+	redisReleaseConcurrentScript = redis.NewScript(`
 local current = redis.call("DECR", KEYS[1])
 if current <= 0 then
     redis.call("DEL", KEYS[1])
@@ -1065,8 +1074,25 @@ func (d *DBMgrBase) RedisCheckFireWall(key string, limit int64, ttl time.Duratio
 	return times <= limit
 }
 
-func (d *DBMgrBase) RedisReleaseFireWall(key string) {
-	_ = redisReleaseFireWallScript.Run(d.RedisInst.Context(), d.RedisInst, []string{key}).Err()
+// 并发槽位获取：仅当当前在途请求数 < limit 时才自增并续期，避免被拒请求虚增计数
+func (d *DBMgrBase) RedisAcquireConcurrent(key string, limit int64, ttl time.Duration) bool {
+	if limit <= 0 {
+		return false
+	}
+	ttlMs := ttl.Milliseconds()
+	if ttlMs <= 0 {
+		ttlMs = 1000
+	}
+	acquired, err := redisAcquireConcurrentScript.Run(d.RedisInst.Context(), d.RedisInst, []string{key}, limit, ttlMs).Int64()
+	if err != nil {
+		return false
+	}
+	return acquired == 1
+}
+
+// 并发槽位释放：引用计数减 1，归零或小于零时删除 key
+func (d *DBMgrBase) RedisReleaseConcurrent(key string) {
+	_ = redisReleaseConcurrentScript.Run(d.RedisInst.Context(), d.RedisInst, []string{key}).Err()
 }
 
 /*

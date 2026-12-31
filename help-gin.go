@@ -1,9 +1,10 @@
 package mybase
 
 import (
-	"github.com/gin-gonic/gin"
 	"net/http"
 	"time"
+
+	"github.com/gin-gonic/gin"
 )
 
 const (
@@ -12,20 +13,16 @@ const (
 	GinKeyRedisLockTtl = "gin_key_redis_lock_ttl" //time.Duration
 )
 
-type HelpRedisFirewall interface {
-	RedisCheckFireWall(key string, limit int64, duration time.Duration) bool
-	RedisDel(key string) bool
-}
-
-type helpRedisFirewallReleaser interface {
-	RedisReleaseFireWall(key string)
+type HelpRedisConcurrent interface {
+	RedisAcquireConcurrent(key string, limit int64, duration time.Duration) bool
+	RedisReleaseConcurrent(key string)
 }
 
 var (
-	helpWall HelpRedisFirewall
+	helpWall HelpRedisConcurrent
 )
 
-func InitGinMidW(wall HelpRedisFirewall) {
+func InitGinMidW(wall HelpRedisConcurrent) {
 	helpWall = wall
 }
 
@@ -94,19 +91,20 @@ func CrossMidW(ctx *gin.Context) {
 	ctx.Next()
 }
 
-// 互斥请求。防止多线程请求。请求完毕后会解锁。
-// @注意：如果是防止暴力破解的话，需要在那个具体的业务上加锁。
-func RedisLockMidW(ctx *gin.Context) {
+type CustomKey func(ctx *gin.Context) string
+
+// 并发数限制中间件：同时最多允许 limit 个在途请求进入（默认 10），请求结束后释放槽位
+func RedisConcurrentMidW(ctx *gin.Context) {
 	key := ctx.GetString(GinKeyRedisLockKey)
 	if key == "" {
-		key = "lock-" + ctx.Request.Method + "-" + ctx.Request.RequestURI + "-" + ctx.ClientIP()
+		key = "concurrent-" + ctx.Request.Method + "-" + ctx.Request.RequestURI + "-" + ctx.ClientIP()
 	}
 	limit := ctx.GetInt64(GinKeyRedisLockCnt)
-	if limit == 0 {
+	if limit <= 0 {
 		limit = 10
 	}
 	duration := ctx.GetDuration(GinKeyRedisLockTtl)
-	if duration == 0 {
+	if duration <= 0 {
 		duration = time.Minute
 	}
 
@@ -115,40 +113,26 @@ func RedisLockMidW(ctx *gin.Context) {
 		return
 	}
 
-	//保护业务的原子性，一致性，完整性
-	if !helpWall.RedisCheckFireWall(key, limit, duration) {
+	if !helpWall.RedisAcquireConcurrent(key, limit, duration) {
 		Abort(ctx, WGErrorBusy)
 		return
 	}
-
+	defer helpWall.RedisReleaseConcurrent(key)
 	ctx.Next()
-
-	//保护期结束
-	if limit > 1 {
-		if rel, ok := helpWall.(helpRedisFirewallReleaser); ok {
-			rel.RedisReleaseFireWall(key)
-		} else {
-			helpWall.RedisDel(key)
-		}
-	} else {
-		helpWall.RedisDel(key)
-	}
 }
 
-// 互斥请求。防止多线程请求
-func GetRedisLockMidW(key string, limit int64, ttl time.Duration) gin.HandlerFunc {
+// 并发数限制中间件（固定 key）
+func GetRedisConcurrentMidW(key string, limit int64, ttl time.Duration) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		ctx.Set(GinKeyRedisLockKey, key)
 		ctx.Set(GinKeyRedisLockCnt, limit)
 		ctx.Set(GinKeyRedisLockTtl, ttl)
-		RedisLockMidW(ctx)
+		RedisConcurrentMidW(ctx)
 	}
 }
 
-type CustomKey func(ctx *gin.Context) string
-
-// 互斥请求。防止多线程请求
-func GetRedisLockCustomMidW(f CustomKey, limit int64, ttl time.Duration) gin.HandlerFunc {
+// 并发数限制中间件（自定义 key）
+func GetRedisConcurrentCustomMidW(f CustomKey, limit int64, ttl time.Duration) gin.HandlerFunc {
 	return func(ctx *gin.Context) {
 		newKey := f(ctx)
 		if newKey == "" {
@@ -158,6 +142,6 @@ func GetRedisLockCustomMidW(f CustomKey, limit int64, ttl time.Duration) gin.Han
 		ctx.Set(GinKeyRedisLockKey, newKey)
 		ctx.Set(GinKeyRedisLockCnt, limit)
 		ctx.Set(GinKeyRedisLockTtl, ttl)
-		RedisLockMidW(ctx)
+		RedisConcurrentMidW(ctx)
 	}
 }

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bytedance/sonic"
 	"github.com/mitchellh/mapstructure"
 )
 
@@ -142,7 +143,7 @@ func LoadCfg(filename string, cfg any) error {
 		return err
 	}
 
-	if err := json.Unmarshal(buf, cfg); err != nil {
+	if err := sonic.Unmarshal(buf, cfg); err != nil {
 		E("LoadCfg Unmarshal error[%s]: %s", fullPathFile, err.Error())
 		return err
 	}
@@ -205,7 +206,7 @@ func DecodeDb(input, output any) error {
 		} else if src.Kind() == reflect.Ptr && src.String() == "*time.Time" && dest.Kind() == reflect.String {
 			if newIn, ok := in.(*time.Time); ok {
 				if newIn == nil {
-					return "1970-07-01T00:00:00+00:00", nil
+					return "1970-01-01T00:00:00+00:00", nil
 				}
 				return newIn.Format(time.RFC3339), nil
 			}
