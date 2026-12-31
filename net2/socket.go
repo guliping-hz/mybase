@@ -74,7 +74,7 @@ func (c *ClientSocket) recvEx() ([]byte, error) {
 	return buffer[:n], nil
 }
 
-func (c *ClientSocket) ConnectHostPort(host string, port uint16, Ttl time.Duration, OnSocket OnSocket, ddb DataDecodeBase) error {
+func (c *ClientSocket) ConnectHostPort(host string, port uint16, Ttl time.Duration, OnSocket OnSocket, ddb DataDecodeBase, afterInit AfterInit) error {
 	//通过域名找IP地址
 	ip, err := net.ResolveIPAddr("", host)
 	if err != nil {
@@ -82,15 +82,15 @@ func (c *ClientSocket) ConnectHostPort(host string, port uint16, Ttl time.Durati
 	}
 	var addr = fmt.Sprintf("%s:%d", ip.IP.String(), port)
 
-	return c.Connect(addr, Ttl, OnSocket, ddb)
+	return c.Connect(addr, Ttl, OnSocket, ddb, afterInit)
 }
 
-func (c *ClientSocket) Connect(addr string, ttl time.Duration, OnSocket OnSocket, ddb DataDecodeBase) error {
+func (c *ClientSocket) Connect(addr string, ttl time.Duration, OnSocket OnSocket, ddb DataDecodeBase, init AfterInit) error {
 	if OnSocket == nil {
 		panic("OnSocket is nil")
 	}
 
-	c.Init(ddb, ttl, 0, OnSocket, c, c)
+	c.Init(ddb, ttl, 0, OnSocket, c, c, init)
 	return c.ReConnect(addr)
 }
 
@@ -114,7 +114,7 @@ func (c *ClientSocket) SetConnect(conn net.Conn) {
 	c.UnionIdStr = fmt.Sprintf("0-%d", c.SessionId()) //本机会话，用0打头
 }
 
-func Agent(conn net.Conn, ttl time.Duration, rTtl time.Duration, OnSocket OnSocket, ddb DataDecodeBase) *ClientSocket {
+func Agent(conn net.Conn, ttl time.Duration, rTtl time.Duration, OnSocket OnSocket, ddb DataDecodeBase, init AfterInit) *ClientSocket {
 	if OnSocket == nil {
 		return nil
 	}
@@ -126,6 +126,6 @@ func Agent(conn net.Conn, ttl time.Duration, rTtl time.Duration, OnSocket OnSock
 	csb := &ClientSocket{}
 	csb.SetConnect(conn)
 
-	csb.Init(ddb, ttl, rTtl, OnSocket, csb, csb)
+	csb.Init(ddb, ttl, rTtl, OnSocket, csb, csb, init)
 	return csb
 }

@@ -2,10 +2,11 @@ package net2
 
 import (
 	"fmt"
-	"github.com/gorilla/websocket"
 	"net"
 	"strconv"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 type ClientWSocket struct {
@@ -62,12 +63,12 @@ func (c *ClientWSocket) recvEx() ([]byte, error) {
 }
 
 // @msgType TextMessage or BinaryMessage
-func (c *ClientWSocket) Connect(addr string, msgType int, ttl time.Duration, OnSocket OnSocket, ddb DataDecodeBase) error {
+func (c *ClientWSocket) Connect(addr string, msgType int, ttl time.Duration, OnSocket OnSocket, ddb DataDecodeBase, init AfterInit) error {
 	if OnSocket == nil {
 		return ErrParam
 	}
 
-	c.Init(ddb, ttl, 0, OnSocket, c, c)
+	c.Init(ddb, ttl, 0, OnSocket, c, c, init)
 	c.msgType = msgType
 	return c.ReConnect(addr)
 }
@@ -93,7 +94,7 @@ func (c *ClientWSocket) SetConnect(conn *websocket.Conn) {
 }
 
 // @msgType TextMessage or BinaryMessage
-func WebAgent(conn *websocket.Conn, msgType int, ttl time.Duration, rTtl time.Duration, OnSocket OnSocket, ddb DataDecodeBase) *ClientWSocket {
+func WebAgent(conn *websocket.Conn, msgType int, ttl time.Duration, rTtl time.Duration, OnSocket OnSocket, ddb DataDecodeBase, init AfterInit) *ClientWSocket {
 	if OnSocket == nil {
 		return nil
 	}
@@ -105,7 +106,7 @@ func WebAgent(conn *websocket.Conn, msgType int, ttl time.Duration, rTtl time.Du
 		msgType: msgType,
 	}
 	csb.SetConnect(conn)
-	csb.Init(ddb, ttl, rTtl, OnSocket, csb, csb)
+	csb.Init(ddb, ttl, rTtl, OnSocket, csb, csb, init)
 	csb.Reactor()
 	return csb
 }

@@ -71,6 +71,8 @@ type iSocket interface {
 	recvEx() ([]byte, error)
 }
 
+type AfterInit func(*Context)
+
 /*
 *
 Socket 事件分发
@@ -147,7 +149,7 @@ func (c *ClientBase) Value(key string) any {
 	return c.Context.Value(key)
 }
 
-func (c *ClientBase) Init(ddb DataDecodeBase, ttl, rTtl time.Duration, onSocket OnSocket, con Conn, socket iSocket) {
+func (c *ClientBase) Init(ddb DataDecodeBase, ttl, rTtl time.Duration, onSocket OnSocket, con Conn, socket iSocket, afterInit AfterInit) {
 	//关闭可能已开启的。
 	c.Shutdown()
 
@@ -162,6 +164,10 @@ func (c *ClientBase) Init(ddb DataDecodeBase, ttl, rTtl time.Duration, onSocket 
 	c.Context.OnSocket = onSocket
 	c.Context.Con = con
 	c.Context.socket = socket
+
+	if afterInit != nil {
+		afterInit(c.Context)
+	}
 }
 
 func (c *ClientBase) Shutdown() {
