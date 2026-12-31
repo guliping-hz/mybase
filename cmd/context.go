@@ -3,8 +3,8 @@ package cmd
 import (
 	"fmt"
 	"math"
-	"reflect"
 
+	"github.com/guliping-hz/mybase"
 	"github.com/guliping-hz/mybase/net2"
 	"google.golang.org/protobuf/proto"
 )
@@ -69,8 +69,16 @@ func (c *Context) resetPackMsg() {
 	}
 }
 
+func (c *Context) ensureHead() {
+	if c.Head == nil {
+		c.Head = new(PackMsg)
+	}
+}
+
 func (c *Context) BackRet(ret int32) bool {
+	c.ensureHead()
 	c.Head.Ret = ret
+	c.Head.Tip = ""
 	c.Head.Binary = nil
 	return c.SendPackMsg(c.Head)
 }
@@ -80,6 +88,7 @@ func (c *Context) BackRet(ret int32) bool {
 //}
 
 func (c *Context) BackRetTip(ret int32, tip string) bool {
+	c.ensureHead()
 	c.Head.Ret = ret
 	c.Head.Tip = tip
 	c.Head.Binary = nil
@@ -87,38 +96,48 @@ func (c *Context) BackRetTip(ret int32, tip string) bool {
 }
 
 func (c *Context) BackData(data proto.Message) bool {
-	bs, _ := proto.Marshal(data)
+	bs, err := proto.Marshal(data)
+	if err != nil {
+		mybase.E("Marshal fail err=%s", err.Error())
+		return false
+	}
 
 	return c.BackDataBuf(bs)
 }
 
 func (c *Context) BackDataBuf(data []byte) bool {
+	c.ensureHead()
 	c.Head.Ret = 0
+	c.Head.Tip = ""
 	c.Head.Binary = data
 	return c.SendPackMsg(c.Head)
 }
 
 // 去掉客户端的seq倒计时，但是没有对应的CMD回调
 func (c *Context) BackWait() bool {
+	c.ensureHead()
 	c.Head.Cmd = 0
 	c.Head.Ret = 0
+	c.Head.Tip = ""
 	return c.SendPackMsg(c.Head)
 }
 
 // 当前不回应客户端，保持代码完整性
 func (c *Context) BackWait0() bool {
+	c.ensureHead()
 	c.Head.Cmd = 0
 	c.Head.Ret = 0
 	c.Head.Seq = 0
+	c.Head.Tip = ""
 	return c.SendPackMsg(c.Head)
 }
 
 func (c *Context) SendRet(cmd any, ret int32) bool {
-	return c.SendPackMsg(&PackMsg{Cmd: int32(reflect.ValueOf(cmd).Int()), Ret: ret})
+	return c.SendPackMsg(&PackMsg{Cmd: cmdToInt32(cmd), Ret: ret})
 }
 
 func (c *Context) SendTip(cmd any, ret int32, tip string) bool {
-	return c.SendPackMsg(&PackMsg{Cmd: int32(reflect.ValueOf(cmd).Int()), Ret: ret, Tip: tip})
+	return c.SendPackMsg(&PackMsg{Cmd: cmdToInt32(cmd), Ret: ret, Tip: tip})
 }
 
 func (c *Context) SendData(cmd any, data proto.Message) bool {

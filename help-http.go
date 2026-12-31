@@ -1,6 +1,7 @@
 package mybase
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"fmt"
 	"io"
@@ -17,13 +18,12 @@ import (
 )
 
 const (
-	TimeFmt             = "2006/01/02 15:04:05.000" //毫秒保留3位有效数字
-	TimeFmtDB           = "2006-01-02 15:04:05"     //写入数据库用的时间
-	TimeFmtDB2          = "2006-01-02 15:04:05.000" //写入数据库用的时间 带上毫秒
-	TimeFmtSeq          = "20060102150405"          //yyyyMMddHHmmss
-	TimeFmtSeqHW        = "20060102150405000"
-	DateFmtDB           = "2006-01-02" //写入数据库用的日期
-	AesKey       string = "Aabc#123admin@12"
+	TimeFmt      = "2006/01/02 15:04:05.000" //毫秒保留3位有效数字
+	TimeFmtDB    = "2006-01-02 15:04:05"     //写入数据库用的时间
+	TimeFmtDB2   = "2006-01-02 15:04:05.000" //写入数据库用的时间 带上毫秒
+	TimeFmtSeq   = "20060102150405"          //yyyyMMddHHmmss
+	TimeFmtSeqHW = "20060102150405000"
+	DateFmtDB    = "2006-01-02" //写入数据库用的日期
 )
 
 // Http 返回值中的code状态码
@@ -391,16 +391,26 @@ func CheckHttpOptions(w http.ResponseWriter, r *http.Request) bool {
 
 func CheckHttpHeader(w http.ResponseWriter, r *http.Request, isProduct bool, preFix, subFix string) (bool, string) {
 	var body, bodyMd5 string
+	var bits []byte
 	//@注意，如果不在ParseForm 之前读取数据的话，后面想在读取就没有了，ParseForm方法会去读取body数据。所以我们这里先把他读取掉。
-	if r.Method == "POST" || r.Method == "PUT" || r.Method == "PATCH" { //如果是带有body的方法，我们先去读取一下body数据。
-		bits, _ := io.ReadAll(r.Body)
-		defer r.Body.Close()
+	if (r.Method == "POST" || r.Method == "PUT" || r.Method == "PATCH") && r.Body != nil { //如果是带有body的方法，我们先去读取一下body数据。
+		var err error
+		bits, err = io.ReadAll(r.Body)
+		_ = r.Body.Close()
+		if err != nil {
+			E("CheckHttpHeader read body err=%v", err)
+			BuildResult1(w, r, WGErrorParam)
+			return false, ""
+		}
 		if len(bits) > 0 {
 			body = string(bits)
 			bodyMd5 = fmt.Sprintf("%x", md5.Sum(bits[:]))
 		}
 	}
 	_ = r.ParseForm()
+	if bits != nil {
+		r.Body = io.NopCloser(bytes.NewReader(bits))
+	}
 
 	debug := r.Form.Get("debug")
 	if !isProduct && debug == "1" {
@@ -436,18 +446,18 @@ func CheckHttpHeader(w http.ResponseWriter, r *http.Request, isProduct bool, pre
 	//fmt.Println("CheckHttpHeader curTime=", curTime, "nonce=", nonce)
 
 	sort.Strings(paramKeys)
-	var plainText = ""
+	var unsignedPlain = ""
 	for _, v := range paramKeys {
-		plainText += v + "=" + paramsMap[v] + "&"
+		unsignedPlain += v + "=" + paramsMap[v] + "&"
 	}
-	plainText = preFix + plainText[0:len(plainText)-1] + subFix
+	unsignedPlain = unsignedPlain[0 : len(unsignedPlain)-1]
+	plainText := preFix + unsignedPlain + subFix
 	var sign = fmt.Sprintf("%x", md5.Sum([]byte(plainText)))
 	var signReq = strings.ToLower(r.Form.Get("sign"))
 
 	//@注意：防止计时攻击 参见：https://coolshell.cn/articles/21003.html  sign!=signReq
 	if subtle.ConstantTimeCompare([]byte(sign), []byte(signReq)) != 1 {
-		//fmt.Printf("CheckHttpHeader md5[%s] %s==%s\n", plainText, sign, signReq)
-		E("CheckHttpHeader md5[%s] %s==%s", plainText, sign, signReq)
+		E("CheckHttpHeader sign mismatch params[%s] reqSign=%s", unsignedPlain, signReq)
 		BuildResult1(w, r, WGErrorSign)
 		return false, ""
 	}

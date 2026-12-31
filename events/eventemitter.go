@@ -2,8 +2,7 @@ package events
 
 import (
 	"container/list"
-	"fmt"
-	"strconv"
+	"reflect"
 	"sync"
 )
 
@@ -11,14 +10,10 @@ type EventData any
 type Handler func(EventData)
 
 func (h Handler) Address() int64 {
-	//rv := reflect.ValueOf(h)
-	address, _ := strconv.ParseInt(fmt.Sprintf("%p", h), 0, 64)
-	//fmt.Println("Address", rv, rv.String(), rv.Pointer(), address)
-	/*
-		Address 0x11f5d60 <events.Handler Value> 18832736 18832736
-		Address 0x11f5d60 <events.Handler Value> 18832736 18832736
-	*/
-	return address
+	if h == nil {
+		return 0
+	}
+	return int64(reflect.ValueOf(h).Pointer())
 }
 
 //type HandlerOnce struct {
@@ -31,6 +26,14 @@ func (h Handler) Address() int64 {
 type PosElement struct {
 	pos *list.Element
 	evt string
+}
+
+type listenerEntry struct {
+	fnAddr  int64
+	handler Handler
+	key     string
+	target  string
+	once    bool
 }
 
 type EventEmitters struct {
@@ -63,29 +66,41 @@ func (e *EventEmitters) Emit(key string, data EventData) {
 	if !ok {
 		return
 	}
-	p := handlers.Front()
-	for p != nil {
-		handler := p.Value.(Handler)
-		p = p.Next()
-		//go handler(data)
-		go e.safeDo(handler, data)
+	for p := handlers.Front(); p != nil; {
+		next := p.Next()
+		entry := p.Value.(*listenerEntry)
+		if entry.once {
+			handlers.Remove(p)
+			if handlerMap, ok := e.dictTargets[entry.target]; ok {
+				if elements, ok := handlerMap[entry.fnAddr]; ok {
+					remaining := elements[:0]
+					for _, el := range elements {
+						if el.pos != p {
+							remaining = append(remaining, el)
+						}
+					}
+					if len(remaining) == 0 {
+						delete(handlerMap, entry.fnAddr)
+						if len(handlerMap) == 0 {
+							delete(e.dictTargets, entry.target)
+						}
+					} else {
+						handlerMap[entry.fnAddr] = remaining
+					}
+				}
+			}
+		}
+		go e.safeDo(entry.handler, data)
+		p = next
 	}
 }
 
 func (e *EventEmitters) Once(key string, handler Handler, target string) bool {
-	address := int64(0)
-	var innerHandler Handler = func(data EventData) {
-		e.off(key, address, target)
-		//go handler(data)
-		go e.safeDo(handler, data)
-	}
-	address = innerHandler.Address()
-	//fmt.Printf("Once address=%d\n", address)
-	return e.On(key, innerHandler, target)
+	return e.addListener(key, handler, target, true)
 }
 
 func (e *EventEmitters) Off(key string, handler Handler, target string) {
-	if key == "" {
+	if key == "" || handler == nil {
 		return
 	}
 	e.off(key, handler.Address(), target)
@@ -119,10 +134,22 @@ func (e *EventEmitters) off(key string, session int64, target string) {
 		}
 
 		if elements, ok := handlerMap[session]; ok {
-			for i := range elements {
-				handlers.Remove(elements[i].pos)
+			remaining := make([]*PosElement, 0, len(elements))
+			for _, el := range elements {
+				if el.evt == key {
+					handlers.Remove(el.pos)
+				} else {
+					remaining = append(remaining, el)
+				}
 			}
-			delete(e.dictTargets[target], session)
+			if len(remaining) == 0 {
+				delete(handlerMap, session)
+				if len(handlerMap) == 0 {
+					delete(e.dictTargets, target)
+				}
+			} else {
+				handlerMap[session] = remaining
+			}
 		}
 		return
 	}
@@ -142,10 +169,16 @@ func (e *EventEmitters) off(key string, session int64, target string) {
 }
 
 func (e *EventEmitters) On(key string, handler Handler, target string) bool {
+	return e.addListener(key, handler, target, false)
+}
+
+func (e *EventEmitters) addListener(key string, handler Handler, target string, once bool) bool {
+	if key == "" || handler == nil {
+		return false
+	}
+
 	e.mutex.Lock()
 	defer e.mutex.Unlock()
-
-	//fmt.Printf("handler=%d\n", handler.Address())
 
 	if e.dictHandlers == nil {
 		//初始化创建
@@ -160,14 +193,20 @@ func (e *EventEmitters) On(key string, handler Handler, target string) bool {
 		e.dictHandlers[key] = handlers
 	}
 
-	pos := handlers.PushBack(handler)
+	hAddress := handler.Address()
+	pos := handlers.PushBack(&listenerEntry{
+		fnAddr:  hAddress,
+		handler: handler,
+		key:     key,
+		target:  target,
+		once:    once,
+	})
 	handlerMap, ok := e.dictTargets[target]
 	if !ok {
 		//创建字典
 		handlerMap = make(map[int64][]*PosElement)
 		e.dictTargets[target] = handlerMap
 	}
-	hAddress := handler.Address()
 	//这里改成列表，是因为可能多个key共享一个handler。
 	handlerMap[hAddress] = append(handlerMap[hAddress], &PosElement{pos, key})
 	return true

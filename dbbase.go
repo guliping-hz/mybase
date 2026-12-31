@@ -3,6 +3,7 @@ package mybase
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-redis/redis/v8"
@@ -32,7 +34,51 @@ const (
 
 var SqlRegExp *regexp.Regexp
 
-// 此函数仅限服务器内部的高频率输入数据使用
+const maxInsertStmtCache = 512
+
+var (
+	redisCheckFireWallScript = redis.NewScript(`
+local current = redis.call("INCR", KEYS[1])
+if current == 1 or redis.call("PTTL", KEYS[1]) < 0 then
+    redis.call("PEXPIRE", KEYS[1], ARGV[1])
+end
+return current
+`)
+	redisReleaseFireWallScript = redis.NewScript(`
+local current = redis.call("DECR", KEYS[1])
+if current <= 0 then
+    redis.call("DEL", KEYS[1])
+end
+return current
+`)
+)
+
+func escapeSqlString(s string) string {
+	replacer := strings.NewReplacer(
+		`\`, `\\`,
+		`'`, `\'`,
+		"\n", `\n`,
+		"\r", `\r`,
+		"\x00", `\0`,
+		"\x1a", `\Z`,
+	)
+	return replacer.Replace(s)
+}
+
+func maskDSN(dsn string) string {
+	atIdx := strings.IndexByte(dsn, '@')
+	if atIdx <= 0 {
+		return dsn
+	}
+	userInfo := dsn[:atIdx]
+	colonIdx := strings.IndexByte(userInfo, ':')
+	if colonIdx < 0 {
+		return dsn
+	}
+	return userInfo[:colonIdx+1] + "***" + dsn[atIdx:]
+}
+
+// 此函数仅限服务器内部的高频率输入数据使用（仅用于日志格式化，切勿拼接执行）
 func WrapSql(query string, args ...any) string {
 	if len(args) == 0 {
 		return query
@@ -40,23 +86,44 @@ func WrapSql(query string, args ...any) string {
 
 	i := 0
 	return SqlRegExp.ReplaceAllStringFunc(query, func(s string) (arg string) {
+		if i >= len(args) {
+			return s
+		}
 		argV := args[i]
+		i++
+		if argV == nil {
+			return "NULL"
+		}
 
-		argvType := reflect.TypeOf(argV)
 		argvValue := reflect.ValueOf(argV)
+		for argvValue.Kind() == reflect.Ptr {
+			if argvValue.IsNil() {
+				return "NULL"
+			}
+			argvValue = argvValue.Elem()
+		}
+
+		if tm, ok := argvValue.Interface().(time.Time); ok {
+			return fmt.Sprintf(`'%s'`, tm.Format(TimeFmtDB))
+		}
+		if b, ok := argvValue.Interface().([]byte); ok {
+			return fmt.Sprintf(`'%s'`, escapeSqlString(string(b)))
+		}
+
 		switch {
-		case argvType.Kind() == reflect.String:
-			//防止 argvValue 字符串中有单引号
-			arg = fmt.Sprintf(`'%s'`, strings.Replace(argvValue.String(), `'`, `\'`, -1))
+		case argvValue.Kind() == reflect.String:
+			arg = fmt.Sprintf(`'%s'`, escapeSqlString(argvValue.String()))
+		case argvValue.Kind() == reflect.Bool:
+			arg = fmt.Sprintf(`%t`, argvValue.Bool())
 		case argvValue.CanInt():
 			arg = fmt.Sprintf(`%v`, argvValue.Int())
 		case argvValue.CanUint():
 			arg = fmt.Sprintf(`%v`, argvValue.Uint())
+		case argvValue.CanFloat():
+			arg = fmt.Sprintf(`%v`, argvValue.Float())
 		default:
-			arg = fmt.Sprintf(`%v`, argV)
+			arg = fmt.Sprintf(`'%s'`, escapeSqlString(fmt.Sprintf(`%v`, argvValue.Interface())))
 		}
-
-		i++
 		return
 	})
 }
@@ -95,8 +162,10 @@ type DBMgrBase struct {
 	RedisInst *redis.Client
 
 	insertStmtCache sync.Map
+	insertStmtCount atomic.Int32
 
 	patchSqlMutex   sync.Mutex
+	patchWg         sync.WaitGroup
 	patchSqlCtx     context.Context
 	patchSqlDict    map[string]*PatchInsert
 	c               *cron.Cron
@@ -123,7 +192,11 @@ func (d *DBMgrBase) Init(ctx context.Context, maxDBCon int, config *gorm.Config,
 		}
 	}
 
-	fmt.Printf("Init Host=%s,Redis=%s[%s][%d]\n", dsn, redisHost, redisPwd, redisDb)
+	maskedRedisPwd := ""
+	if redisPwd != "" {
+		maskedRedisPwd = "***"
+	}
+	fmt.Printf("Init Host=%s,Redis=%s[%s][%d]\n", maskDSN(dsn), redisHost, maskedRedisPwd, redisDb)
 
 	if config == nil {
 		config = &gorm.Config{
@@ -213,15 +286,12 @@ func (d *DBMgrBase) Init(ctx context.Context, maxDBCon int, config *gorm.Config,
 	})
 	d.c.Start()
 	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				d.c.Stop()
-				d.patchInsertAll("")
-				ctxCancelF()
-				return
-			}
-		}
+		<-ctx.Done()
+		<-d.c.Stop().Done()
+		d.patchInsertAll("")
+		d.patchWg.Wait()
+		d.closeStmtCache()
+		ctxCancelF()
 	}()
 
 	return err
@@ -244,41 +314,62 @@ func (d *DBMgrBase) Wait() {
 	<-d.patchSqlCtx.Done()
 }
 
-func (d *DBMgrBase) patchInsertAll(key string) {
-	//fmt.Println("patchInsertAll")
-	d.patchSqlMutex.Lock()
-	defer d.patchSqlMutex.Unlock()
-
-	insertF := func(k string, v *PatchInsert) {
-		if strings.Contains(k, ".") {
-			schemeAndTableName := strings.Split(k, ".")
-			scheme := schemeAndTableName[0]
-			tableName := schemeAndTableName[1]
-			var cnt int64
-			if d.GormDb.Raw(`SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`, scheme, tableName).Scan(&cnt); cnt == 0 {
-				d.GormDb.Table(k).Migrator().CreateTable(v.Model)
-			}
-		} else {
-			if !d.GormDb.Migrator().HasTable(k) {
-				d.GormDb.Table(k).Migrator().CreateTable(v.Model)
-			}
+func (d *DBMgrBase) closeStmtCache() {
+	d.insertStmtCache.Range(func(key, value any) bool {
+		if stmt, ok := value.(*sql.Stmt); ok && stmt != nil {
+			_ = stmt.Close()
 		}
+		d.insertStmtCache.Delete(key)
+		return true
+	})
+	d.insertStmtCount.Store(0)
+}
 
-		//panic报错  目前的Gorm不支持 []any  那么只能暂时先把log以 []map[string]any的形式存起来
-		if tx := d.GormDb.Table(k).Model(v.Model).Create(v.Logs); tx.Error != nil {
-			//W("patchInsertAll key:%s err:%s", key, tx.Error.Error())
-		}
-		delete(d.patchSqlDict, k)
+func (d *DBMgrBase) flushPatchBatch(k string, v *PatchInsert) {
+	if v == nil || len(v.Logs) == 0 {
+		return
 	}
-
-	if key == "" {
-		for k, v := range d.patchSqlDict {
-			insertF(k, v)
+	if strings.Contains(k, ".") {
+		schemeAndTableName := strings.SplitN(k, ".", 2)
+		scheme := schemeAndTableName[0]
+		tableName := schemeAndTableName[1]
+		var cnt int64
+		if d.GormDb.Raw(`SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?`, scheme, tableName).Scan(&cnt); cnt == 0 {
+			if err := d.GormDb.Table(k).Migrator().CreateTable(v.Model); err != nil {
+				E("patchInsertAll create table key:%s err:%s", k, err.Error())
+			}
 		}
 	} else {
-		if v, ok := d.patchSqlDict[key]; ok {
-			insertF(key, v)
+		if !d.GormDb.Migrator().HasTable(k) {
+			if err := d.GormDb.Table(k).Migrator().CreateTable(v.Model); err != nil {
+				E("patchInsertAll create table key:%s err:%s", k, err.Error())
+			}
 		}
+	}
+
+	//panic报错  目前的Gorm不支持 []any  那么只能暂时先把log以 []map[string]any的形式存起来
+	if tx := d.GormDb.Table(k).Model(v.Model).Create(v.Logs); tx.Error != nil {
+		E("patchInsertAll key:%s cnt:%d err:%s", k, len(v.Logs), tx.Error.Error())
+	}
+}
+
+func (d *DBMgrBase) patchInsertAll(key string) {
+	var pending map[string]*PatchInsert
+
+	d.patchSqlMutex.Lock()
+	if key == "" {
+		if len(d.patchSqlDict) > 0 {
+			pending = d.patchSqlDict
+			d.patchSqlDict = make(map[string]*PatchInsert)
+		}
+	} else if v, ok := d.patchSqlDict[key]; ok {
+		pending = map[string]*PatchInsert{key: v}
+		delete(d.patchSqlDict, key)
+	}
+	d.patchSqlMutex.Unlock()
+
+	for k, v := range pending {
+		d.flushPatchBatch(k, v)
 	}
 }
 
@@ -316,7 +407,11 @@ func (d *DBMgrBase) CreateLimit(log any, limit int) (tx *gorm.DB) {
 				}
 
 				rTypeField := rT.Field(i)
-				name := rTypeField.Tag.Get("json")
+				tagKey := d.createBatchTag
+				if tagKey == "" {
+					tagKey = "json"
+				}
+				name := rTypeField.Tag.Get(tagKey)
 				if name == "" {
 					if rValType != nil && rValType.Kind() == reflect.Struct {
 						searchF(rValField)
@@ -340,9 +435,8 @@ func (d *DBMgrBase) CreateLimit(log any, limit int) (tx *gorm.DB) {
 
 		key := t.TableName()
 
+		var batchToFlush *PatchInsert
 		d.patchSqlMutex.Lock()
-		defer d.patchSqlMutex.Unlock()
-
 		if _, ok := d.patchSqlDict[key]; ok {
 			d.patchSqlDict[key].Logs = append(d.patchSqlDict[key].Logs, newV)
 		} else {
@@ -353,9 +447,18 @@ func (d *DBMgrBase) CreateLimit(log any, limit int) (tx *gorm.DB) {
 		}
 
 		if len(d.patchSqlDict[key].Logs) >= limit {
-			//短时间累计很多数据，需要立刻插入
-			go d.patchInsertAll(key)
-			return nil
+			//短时间累计很多数据，立即拆离批次并异步插入
+			batchToFlush = d.patchSqlDict[key]
+			delete(d.patchSqlDict, key)
+		}
+		d.patchSqlMutex.Unlock()
+
+		if batchToFlush != nil {
+			d.patchWg.Add(1)
+			go func(k string, b *PatchInsert) {
+				defer d.patchWg.Done()
+				d.flushPatchBatch(k, b)
+			}(key, batchToFlush)
 		}
 
 		return nil
@@ -685,7 +788,7 @@ func (d *DBMgrBase) InsertExWithLastId(lastId bool, query string, args ...interf
 }
 
 func (d *DBMgrBase) InsertExWithLastIdEx(log, lastId bool, query string, args ...interface{}) (int64, error, bool) {
-	//缓存stmt模式
+	//缓存stmt模式（带上限保护，避免动态 SQL 导致 MySQL prepared stmt 句柄泄漏）
 	stmtV, ok := d.insertStmtCache.Load(query)
 	var stmt *sql.Stmt
 	if !ok {
@@ -694,8 +797,19 @@ func (d *DBMgrBase) InsertExWithLastIdEx(log, lastId bool, query string, args ..
 			E("InsertEx=%s,Prepare error=%s", WrapSql(query, args...), err.Error())
 			return -1, err, false
 		}
-		stmt = stmtNew
-		d.insertStmtCache.Store(query, stmt) //缓存起来
+		if d.insertStmtCount.Load() < maxInsertStmtCache {
+			actual, loaded := d.insertStmtCache.LoadOrStore(query, stmtNew)
+			if loaded {
+				_ = stmtNew.Close()
+				stmt = actual.(*sql.Stmt)
+			} else {
+				d.insertStmtCount.Add(1)
+				stmt = stmtNew
+			}
+		} else {
+			stmt = stmtNew
+			defer stmtNew.Close()
+		}
 	} else {
 		stmt = stmtV.(*sql.Stmt)
 	}
@@ -881,11 +995,11 @@ func (d *DBMgrBase) RedisSet(key string, value interface{}) (bool, error) {
 }
 
 func (d *DBMgrBase) RedisGet(key string) (string, error) {
-	if !d.RedisExists(key) {
+	val, err := d.RedisInst.Get(d.RedisInst.Context(), key).Result()
+	if errors.Is(err, redis.Nil) {
 		return "", ErrNoData
 	}
-
-	return d.RedisInst.Get(d.RedisInst.Context(), key).Result()
+	return val, err
 }
 
 func (d *DBMgrBase) RedisIncrBy(key string, incr int64) (int64, error) {
@@ -940,12 +1054,19 @@ func (d *DBMgrBase) RedisHIncrByGetVer(key string) (int64, error) {
 防刷，防止暴力破解
 */
 func (d *DBMgrBase) RedisCheckFireWall(key string, limit int64, ttl time.Duration) bool {
-	times, err := d.RedisInst.Incr(d.RedisInst.Context(), key).Result()
+	ttlMs := ttl.Milliseconds()
+	if ttlMs <= 0 {
+		ttlMs = 1000
+	}
+	times, err := redisCheckFireWallScript.Run(d.RedisInst.Context(), d.RedisInst, []string{key}, ttlMs).Int64()
 	if err != nil {
 		return false
 	}
-	d.RedisExpire(key, ttl)
 	return times <= limit
+}
+
+func (d *DBMgrBase) RedisReleaseFireWall(key string) {
+	_ = redisReleaseFireWallScript.Run(d.RedisInst.Context(), d.RedisInst, []string{key}).Err()
 }
 
 /*
@@ -956,13 +1077,17 @@ func (d *DBMgrBase) RedisHGetAll(key string, dataPtr interface{}) error {
 	sc := d.RedisInst.HGetAll(d.RedisInst.Context(), key)
 	//D("RedisHGetAll sc=%v", sc)
 	if sc.Err() != nil {
-		if sc.Err() == redis.Nil {
+		if errors.Is(sc.Err(), redis.Nil) {
 			return ErrNoData
 		}
 		E("GetHM err=%v", sc.Err())
 		return sc.Err()
 	}
-	return DecodeRedis(sc.Val(), dataPtr)
+	vals := sc.Val()
+	if len(vals) == 0 {
+		return ErrNoData
+	}
+	return DecodeRedis(vals, dataPtr)
 }
 
 /*
@@ -975,8 +1100,11 @@ func (d *DBMgrBase) RedisHGetAllEx(key string, dataPtr interface{}) error {
 		return ErrNoData
 	}
 
-	wir, _ := d.RedisHIncrByFlagCheck(key)
-	if wir != 0 {
+	wir, err := d.RedisHIncrByFlagCheck(key)
+	if err != nil {
+		return err
+	}
+	if wir > 0 {
 		return ErrIsWriting
 	}
 
@@ -995,14 +1123,13 @@ func (d *DBMgrBase) RedisHGetAllExLoop(key string, dataPtr interface{}, tryCnt i
 			if tryCnt >= 0 {
 				if tryCnt == 0 {
 					if force {
-						d.RedisHGetAll(key, dataPtr)
-						return nil
+						return d.RedisHGetAll(key, dataPtr)
 					}
 					return ErrTryMax
 				}
 				tryCnt--
 			}
-			time.Sleep(time.Microsecond * 50)
+			time.Sleep(time.Millisecond * 2)
 			continue
 		}
 		return err
@@ -1023,7 +1150,10 @@ func (d *DBMgrBase) RedisHMSet(key string, data interface{}, expire time.Duratio
 	if err != nil {
 		return err
 	}
-	sc := d.RedisInst.HMSet(d.RedisInst.Context(), key, dataMap)
+	if len(dataMap) == 0 {
+		return nil
+	}
+	sc := d.RedisInst.HSet(d.RedisInst.Context(), key, dataMap)
 	//D("RedisHMSet sc=%v", sc)
 
 	if sc.Err() == nil && expire >= 0 {
@@ -1038,7 +1168,10 @@ func (d *DBMgrBase) RedisHMSet(key string, data interface{}, expire time.Duratio
 正常写入redis的数据，如果其他服务器正在写入，那么直接返回错误,如果缓存的信息比本地版本高也返回错误
 */
 func (d *DBMgrBase) RedisHMSetEx(key string, data interface{}, ver int64, ignoreVer bool, expire time.Duration) error {
-	wflag, _ := d.RedisHIncrByFlagAdd(key)
+	wflag, err := d.RedisHIncrByFlagAdd(key)
+	if err != nil {
+		return err
+	}
 	defer d.RedisHIncrByFlagRelease(key)
 
 	if wflag > 1 {
@@ -1046,7 +1179,10 @@ func (d *DBMgrBase) RedisHMSetEx(key string, data interface{}, ver int64, ignore
 	}
 
 	if !ignoreVer {
-		cur, _ := d.RedisHIncrByGetVer(key)
+		cur, err := d.RedisHIncrByGetVer(key)
+		if err != nil {
+			return err
+		}
 		if cur > ver {
 			return ErrDataOld
 		}

@@ -15,16 +15,22 @@ func (e H) GetInterface(key string) (any, bool) {
 
 func (e H) GetH(key string) (H, bool) {
 	dataI, ok := e.GetInterface(key)
-	if !ok {
+	if !ok || dataI == nil {
 		return nil, false
 	}
-	data, ok := dataI.(map[string]any)
-	return H(data), ok
+	switch data := dataI.(type) {
+	case H:
+		return data, true
+	case map[string]any:
+		return H(data), true
+	default:
+		return nil, false
+	}
 }
 
 func (e H) ForceInt64(key string) int64 {
 	if r, ok := e.GetInt64(key); !ok {
-		if dataI, ok1 := e.GetInterface(key); !ok1 {
+		if dataI, ok1 := e.GetInterface(key); !ok1 || dataI == nil {
 			return 0
 		} else {
 			rV := reflect.ValueOf(dataI)
@@ -38,7 +44,7 @@ func (e H) ForceInt64(key string) int64 {
 
 func (e H) ForceString(key string) string {
 	dataI, ok := e.GetInterface(key)
-	if !ok {
+	if !ok || dataI == nil {
 		return ""
 	}
 
@@ -58,7 +64,7 @@ func (e H) ForceString(key string) string {
 
 func (e H) GetInt64(key string) (ret int64, ok bool) {
 	dataI, ok := e.GetInterface(key)
-	if !ok {
+	if !ok || dataI == nil {
 		return 0, false
 	}
 
@@ -92,17 +98,22 @@ func (e H) GetInt(key string) (int, bool) {
 
 func (e H) GetUInt64(key string) (uint64, bool) {
 	dataI, ok := e.GetInterface(key)
-	if !ok {
+	if !ok || dataI == nil {
 		return 0, false
 	}
 
 	rV := reflect.ValueOf(dataI)
-	if rV.Kind() == reflect.Uint || rV.Kind() == reflect.Uint8 || rV.Kind() == reflect.Uint16 ||
-		rV.Kind() == reflect.Uint32 || rV.Kind() == reflect.Uint64 || rV.Kind() == reflect.Uintptr {
+	if rV.CanUint() {
 		return rV.Uint(), true
 	}
+	if rV.Kind() == reflect.String {
+		if u, err := strconv.ParseUint(rV.String(), 10, 64); err == nil {
+			return u, true
+		}
+		return 0, false
+	}
 	v, ok := e.GetInt64(key)
-	if ok {
+	if ok && v >= 0 {
 		return uint64(v), true
 	}
 	return 0, false
@@ -110,7 +121,7 @@ func (e H) GetUInt64(key string) (uint64, bool) {
 
 func (e H) GetFloat64(key string) (float64, bool) {
 	dataI, ok := e.GetInterface(key)
-	if !ok {
+	if !ok || dataI == nil {
 		return 0, false
 	}
 
@@ -123,7 +134,7 @@ func (e H) GetFloat64(key string) (float64, bool) {
 
 func (e H) GetString(key string) (string, bool) {
 	dataI, ok := e.GetInterface(key)
-	if !ok {
+	if !ok || dataI == nil {
 		return "", false
 	}
 
@@ -136,7 +147,7 @@ func (e H) GetString(key string) (string, bool) {
 
 func (e H) GetBool(key string) (bool, bool) {
 	dataI, ok := e.GetInterface(key)
-	if !ok {
+	if !ok || dataI == nil {
 		return false, false
 	}
 

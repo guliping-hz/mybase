@@ -1,9 +1,7 @@
 package mybase
 
 import (
-	"encoding/json"
 	"fmt"
-	"github.com/mitchellh/mapstructure"
 	"math"
 	"os"
 	"path/filepath"
@@ -14,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/mitchellh/mapstructure"
 )
 
 func CreateRecoveryFunc(key string, errOccur func()) func() {
@@ -36,9 +36,8 @@ func GetFullPath(filename string) (string, error) {
 	if err != nil {
 		return filename, err
 	}
-	strings.Replace(filename, "\\", "/", -1)
-	fullPath := filePath + "/" + filename
-	return fullPath, nil
+	clean := strings.ReplaceAll(filename, "\\", "/")
+	return filepath.ToSlash(filepath.Join(filePath, clean)), nil
 }
 
 func ConvertVersion(version string) int64 {
@@ -65,28 +64,38 @@ func ConvertVersion(version string) int64 {
 	return versum
 }
 
-func CompileVer(ver1, ver2 string) int {
+func CompareVer(ver1, ver2 string) int {
 	s1 := strings.Split(ver1, ".")
 	s2 := strings.Split(ver2, ".")
 
-	for i := 0; i < len(s1) && i < len(s2); i++ {
-		n1, _ := strconv.Atoi(s1[i])
-		n2, _ := strconv.Atoi(s2[i])
-
+	maxLen := len(s1)
+	if len(s2) > maxLen {
+		maxLen = len(s2)
+	}
+	for i := 0; i < maxLen; i++ {
+		var n1, n2 int
+		if i < len(s1) {
+			n1, _ = strconv.Atoi(s1[i])
+		}
+		if i < len(s2) {
+			n2, _ = strconv.Atoi(s2[i])
+		}
 		if n1 > n2 { //ver1 大
 			return 1
 		} else if n1 < n2 { //ver2 大
 			return -1
 		}
 	}
+	return 0
+}
 
-	if len(s1) == len(s2) {
-		return 0
-	} else if len(s1) > len(s2) {
-		return 1
-	} else {
-		return -1
-	}
+/*
+	@Deprecated
+
+Use CompareVer
+*/
+func CompileVer(ver1, ver2 string) int {
+	return CompareVer(ver1, ver2)
 }
 
 func EarthDistance(lat1, lng1, lat2, lng2 float64) float64 {
@@ -99,7 +108,13 @@ func EarthDistance(lat1, lng1, lat2, lng2 float64) float64 {
 	lng2 = lng2 * rad
 
 	theta := lng2 - lng1
-	dist := math.Acos(math.Sin(lat1)*math.Sin(lat2) + math.Cos(lat1)*math.Cos(lat2)*math.Cos(theta))
+	cosVal := math.Sin(lat1)*math.Sin(lat2) + math.Cos(lat1)*math.Cos(lat2)*math.Cos(theta)
+	if cosVal > 1.0 {
+		cosVal = 1.0
+	} else if cosVal < -1.0 {
+		cosVal = -1.0
+	}
+	dist := math.Acos(cosVal)
 
 	return dist * radius
 }
@@ -141,14 +156,7 @@ func GetTodayMidnightEx(theTime *time.Time) time.Time {
 		now := time.Now()
 		theTime = &now
 	}
-	strTime := fmt.Sprintf("%04d-%02d-%02d 00:00:00", theTime.Year(), theTime.Month(), theTime.Day())
-	midnight, err := time.ParseInLocation(TimeFmtDB, strTime, theTime.Location())
-	if err != nil {
-		E("err=%v", err)
-		return *theTime
-	}
-	//fmt.Printf("midnight = %d\n", midnight.Unix())
-	return midnight
+	return time.Date(theTime.Year(), theTime.Month(), theTime.Day(), 0, 0, 0, 0, theTime.Location())
 }
 
 // 获取到今天0点的time.Time
@@ -158,7 +166,7 @@ func GetTodayMidnight() time.Time {
 
 // 明天0点
 func GetTomorrowMidnight() time.Time {
-	return GetTodayMidnightEx(nil).Add(time.Hour * 24)
+	return GetTodayMidnightEx(nil).AddDate(0, 0, 1)
 }
 
 /*
@@ -238,16 +246,27 @@ func DecodeEx(input, outputPtr any, weakly bool, hook mapstructure.DecodeHookFun
 outputPtr 如果是 切片int数组，建议传int64
 */
 func SameTransfer(input, outputPtr any) {
-	var vOE reflect.Value
-	vO := reflect.ValueOf(outputPtr)
-	if vO.Kind() != reflect.Ptr {
-		panic("outputPtr must be ptr")
+	if outputPtr == nil {
+		panic("outputPtr must be non-nil ptr")
 	}
-	vOE = vO.Elem()
+	vO := reflect.ValueOf(outputPtr)
+	if vO.Kind() != reflect.Ptr || vO.IsNil() {
+		panic("outputPtr must be non-nil ptr")
+	}
+	vOE := vO.Elem()
+
+	if input == nil {
+		vOE.Set(reflect.Zero(vOE.Type()))
+		return
+	}
 
 	var vIE reflect.Value
 	vI := reflect.ValueOf(input)
 	if vI.Kind() == reflect.Ptr {
+		if vI.IsNil() {
+			vOE.Set(reflect.Zero(vOE.Type()))
+			return
+		}
 		vIE = vI.Elem()
 	} else {
 		vIE = vI
@@ -257,29 +276,36 @@ func SameTransfer(input, outputPtr any) {
 		vIEKind := vIE.Kind()
 		vOEKind := vOE.Kind()
 		if (vIEKind == reflect.Slice || vIEKind == reflect.Array) && (vOEKind == reflect.Slice || vOEKind == reflect.Array) {
-			if vOE.Len() < vIE.Len() {
-				vOE.Grow(vIE.Len() - vOE.Len())
+			if vOEKind == reflect.Slice {
+				if vOE.Cap() < vIE.Len() {
+					vOE.Grow(vIE.Len() - vOE.Len())
+				}
 				vOE.SetLen(vIE.Len())
+			} else if vOE.Len() < vIE.Len() {
+				goto FAIL
 			}
 
 			for i := 0; i < vIE.Len(); i++ {
 				vIEi := vIE.Index(i)
 				vOEi := vOE.Index(i)
 
-				//log.Println("vIEi type", vIEi.Kind().String())
-				//log.Println("vOEi type", vOEi.Kind().String())
-
 				if vIEi.Kind() == reflect.Interface {
+					if vIEi.IsNil() {
+						vOEi.Set(reflect.Zero(vOEi.Type()))
+						continue
+					}
 					vIEi = vIEi.Elem()
 				}
-
-				//log.Println("vIEi type", vIEi.Kind().String())
-				//log.Println("vOEi type", vOEi.Kind().String())
 
 				if vIEi.CanConvert(vOEi.Type()) {
 					vOEi.Set(vIEi.Convert(vOEi.Type()))
 				} else {
 					goto FAIL
+				}
+			}
+			if vOEKind == reflect.Array {
+				for i := vIE.Len(); i < vOE.Len(); i++ {
+					vOE.Index(i).Set(reflect.Zero(vOE.Index(i).Type()))
 				}
 			}
 			return

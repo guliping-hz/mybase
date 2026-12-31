@@ -3,7 +3,7 @@ package mybase
 import (
 	"fmt"
 	"os"
-	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"sync"
@@ -22,13 +22,8 @@ var (
 )
 
 func InitLogBigFile(isProd bool, dir, prefix string, limitSize int64, limitDay time.Duration) error {
-	//if runtime.GOOS == "linux" && isProd { //linux需要制定一个比较大的磁盘
-	//	linuxDetail, err := filepath.Abs(filepath.Dir(os.Args[0]))
-	//	if err != nil {
-	//		return err
-	//	}
-	//	dir = linuxDir + linuxDetail //更换目录
-	//}
+	logBigMutex.Lock()
+	defer logBigMutex.Unlock()
 
 	logBigDir = dir + "/logbig"
 	logBigPrefix = prefix
@@ -39,52 +34,69 @@ func InitLogBigFile(isProd bool, dir, prefix string, limitSize int64, limitDay t
 		return err
 	}
 
-	return initLogBigFile()
+	return initLogBigFileLocked()
 }
 
 func initLogBigFile() error {
+	logBigMutex.Lock()
+	defer logBigMutex.Unlock()
+	return initLogBigFileLocked()
+}
+
+func initLogBigFileLocked() error {
 	entrys, err := os.ReadDir(logBigDir)
 	if err != nil {
 		return err
 	}
 
 	now := time.Now()
-	limitDayFileName := fmt.Sprintf("%s-%s-", logBigPrefix, now.Add(-time.Hour*24*logBigLimitDay).Format(DateFmtDB))
-	filePattern := fmt.Sprintf("%s-%s-", logBigPrefix, now.Format(DateFmtDB))
-	//fmt.Println(limitDayFileName, filePattern)
-	expToday, _ := regexp.Compile(filePattern + `(\d+).log$`)
-	curFileName := ""
-	seq := int64(0)
-	var curFileInfo os.FileInfo
-	//从当前的日志列表中找出最大的文件seq
+	cutoffDate := now.Add(-time.Hour * 24 * logBigLimitDay).Format(DateFmtDB)
+	todayDate := now.Format(DateFmtDB)
+	expFile, err := regexp.Compile("^" + regexp.QuoteMeta(logBigPrefix) + `-(\d{4}-\d{2}-\d{2})-(\d+)\.log$`)
+	if err != nil {
+		return err
+	}
+
+	maxSeq := int64(-1)
+	var maxFileInfo os.FileInfo
 	for i := range entrys {
-		curFileName = entrys[i].Name()
-		if curFileName < limitDayFileName {
-			_ = os.Remove(path.Join(logBigDir, curFileName))
+		name := entrys[i].Name()
+		finds := expFile.FindStringSubmatch(name)
+		if finds == nil {
 			continue
 		}
-
-		curFileInfo, _ = entrys[i].Info()
-		//fmt.Println(i, entrys[i].Name(), curFileInfo.ModTime().Format(TimeFmtDB))
-		finds := expToday.FindStringSubmatch(curFileName)
-		if finds != nil {
-			seq, _ = strconv.ParseInt(finds[1], 10, 32)
+		if finds[1] < cutoffDate {
+			_ = os.Remove(filepath.Join(logBigDir, name))
+			continue
+		}
+		if finds[1] != todayDate {
+			continue
+		}
+		parsedSeq, err := strconv.ParseInt(finds[2], 10, 64)
+		if err == nil && parsedSeq > maxSeq {
+			maxSeq = parsedSeq
+			maxFileInfo, _ = entrys[i].Info()
 		}
 	}
 
-	if curFileInfo != nil && curFileInfo.Size() > logBigLimitSize {
-		seq++
+	seq := int64(0)
+	if maxSeq >= 0 {
+		seq = maxSeq
+		if maxFileInfo != nil && maxFileInfo.Size() >= logBigLimitSize {
+			seq++
+		}
 	}
-	curFileName = filePattern + fmt.Sprintf("%03d.log", seq)
-	//fmt.Println(curFileName)
-	if logCurFileName != curFileName {
-		logCurFileName = curFileName
-		logBigMutex.Lock()
-		defer logBigMutex.Unlock()
+	curFileName := fmt.Sprintf("%s-%s-%03d.log", logBigPrefix, todayDate, seq)
+	if logBigFile == nil || logCurFileName != curFileName {
+		newFile, err := os.OpenFile(filepath.Join(logBigDir, curFileName), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+		if err != nil {
+			return err
+		}
 		if logBigFile != nil {
 			_ = logBigFile.Close()
 		}
-		logBigFile, _ = os.OpenFile(logBigDir+"/"+logCurFileName, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+		logBigFile = newFile
+		logCurFileName = curFileName
 	}
 	return nil
 }
@@ -101,13 +113,13 @@ func LogBig(format string, args ...any) {
 		return
 	}
 
-	if info, err := logBigFile.Stat(); err == nil {
-		if info.Size() >= logBigLimitSize {
-			logBigFile.Close()
-			logBigMutex.Unlock() //解锁一下
-			initLogBigFile()
-			logBigMutex.Lock()
-		}
+	if info, err := logBigFile.Stat(); err == nil && info.Size() >= logBigLimitSize {
+		_ = logBigFile.Close()
+		logBigFile = nil
+		_ = initLogBigFileLocked()
+	}
+	if logBigFile == nil {
+		return
 	}
 	_, _ = logBigFile.WriteString(time.Now().Format(TimeFmtLog2) + " ") //时间
 	_, _ = fmt.Fprintf(logBigFile, format, args...)                     //写入内容

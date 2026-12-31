@@ -38,7 +38,7 @@ func (t *TestCli) OnRecvMsg(conn Conn, buf []byte) bool {
 
 func (t *TestCli) ConnectLobby() {
 	log.Printf("try connect\n")
-	if err := t.Connect("127.0.0.1:5302", time.Second*60, t, nil); err != nil {
+	if err := t.Connect("127.0.0.1:5302", time.Second*60, t, nil, nil); err != nil {
 		go func() {
 			time.Sleep(time.Second * 3)
 			t.ConnectLobby()

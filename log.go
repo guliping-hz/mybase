@@ -4,12 +4,13 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"runtime"
 	"runtime/debug"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
-	"runtime"
-	"strings"
 )
 
 // Colors
@@ -49,9 +50,12 @@ var (
 	logSaveDay               = 365 * 24 * time.Hour //默认日志保存365天
 	isProduct                = true
 
-	chanLog   chan *logLevelMsg
-	ctxLog    context.Context
-	ctxCancel func()
+	logMu         sync.Mutex
+	printHookOnce sync.Once
+	chanLog       chan *logLevelMsg
+	chanLogDone   chan struct{}
+	ctxLog        context.Context
+	ctxCancel     func()
 )
 
 func AddHook(hook logrus.Hook) {
@@ -116,22 +120,42 @@ func initLogFile() error {
 	remFilePath := fmt.Sprintf("%s/%s-%s.log", logDir, logName, now.Add(-logSaveDay).Format(DateFmtDB))
 	_ = os.Remove(remFilePath)
 
-	// You could set this to any `io.Writer` such as a file
-	//D("logFile =", logFile)
-	if logFile != nil { //检查之前的File
-		//D("True")
-		_ = logFile.Close()
-	} else {
-		//D("False")
-	}
-
 	logFileHere, err := os.OpenFile(logFilePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
 	if err != nil {
 		logMy.Errorf("创建/打开日志文件[%s]失败: err=%s\n", logFilePath, err)
-	} else {
-		logMy.Out = logFileHere
+		return err
 	}
-	return err
+
+	oldFile := logFile
+	logFile = logFileHere
+	logMy.Out = logFileHere
+	if oldFile != nil {
+		_ = oldFile.Close()
+	}
+	return nil
+}
+
+func dispatchLogMsg(l *logLevelMsg) {
+	switch l.level {
+	case logrus.PanicLevel:
+		logMy.Panicln(l.msg)
+	case logrus.FatalLevel:
+		logMy.Fatalln(l.msg)
+	case logrus.ErrorLevel, Custom2:
+		logMy.Errorln(l.msg)
+	case logrus.WarnLevel:
+		logMy.Warnln(l.msg)
+	case logrus.InfoLevel:
+		logMy.Infoln(l.msg)
+	case logrus.DebugLevel:
+		logMy.Debugln(l.msg)
+	case logrus.TraceLevel:
+		logMy.Traceln(l.msg)
+	case Custom: //自定义统一为warning
+		logMy.Warnln(l.msg)
+	case ChangeFile:
+		_ = initLogFile()
+	}
 }
 
 /*
@@ -139,15 +163,9 @@ func initLogFile() error {
 @day 保留多少天的日志
 */
 func initLogDir(dir, fileName string, day int) error {
-	//var osname = string(runtime.GOOS)
-	//fmt.Println("os is", osname)
-	//dir, err := filepath.Abs(filepath.Dir(os.Args[0]))
-	//if err != nil {
-	//	return err
-	//}
-	//if runtime.GOOS == "linux" && logDirCfg != "" && isInProduct { //linux需要制定一个比较大的磁盘
-	//	dir = logDirCfg + "/" + dir
-	//}
+	logMu.Lock()
+	defer logMu.Unlock()
+
 	logDir = dir + "/log"
 	logName = fileName
 	logSaveDay = time.Duration(day) * 24 * time.Hour
@@ -155,52 +173,45 @@ func initLogDir(dir, fileName string, day int) error {
 	if err := os.MkdirAll(logDir /*os.ModeDir*/, 0744); err != nil {
 		return err
 	}
-	ctxLog, ctxCancel = context.WithCancel(context.Background())
-	if chanLog == nil {
-		chanLog = make(chan *logLevelMsg, 10)
-		go func() {
-			defer close(chanLog)
-			for {
-				select {
-				case l := <-chanLog:
-					switch l.level {
-					// PanicLevel level, highest level of severity. Logs and then calls panic with the
-					// message passed to Debug, Info, ...
-					case logrus.PanicLevel:
-						// FatalLevel level. Logs and then calls `logger.Exit(1)`. It will exit even if the
-						// logging level is set to Panic.
-						logMy.Panicln(l.msg)
-					case logrus.FatalLevel:
-						// ErrorLevel level. Logs. Used for errors that should definitely be noted.
-						// Commonly used for hooks to send errors to an error tracking service.
-						logMy.Fatalln(l.msg)
-					case logrus.ErrorLevel, Custom2:
-						// WarnLevel level. Non-critical entries that deserve eyes.
-						logMy.Errorln(l.msg)
-					case logrus.WarnLevel:
-						// InfoLevel level. General operational entries about what's going on inside the
-						// application.
-						logMy.Warnln(l.msg)
-					case logrus.InfoLevel:
-						// DebugLevel level. Usually only enabled when debugging. Very verbose logging.
-						logMy.Infoln(l.msg)
-					case logrus.DebugLevel:
-						// TraceLevel level. Designates finer-grained informational events than the Debug.
-						logMy.Debugln(l.msg)
-					case logrus.TraceLevel:
-						logMy.Traceln(l.msg)
-					case Custom: //自定义统一为warning
-						logMy.Warnln(l.msg)
-					case ChangeFile:
-						_ = initLogFile()
+	if ctxCancel != nil {
+		return initLogFile()
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan *logLevelMsg, 1024)
+	doneCh := make(chan struct{})
+	ctxLog = ctx
+	ctxCancel = cancel
+	chanLog = ch
+	chanLogDone = doneCh
+
+	err := initLogFile()
+	go func() {
+		defer close(doneCh)
+		for {
+			select {
+			case l := <-ch:
+				dispatchLogMsg(l)
+			case <-ctx.Done():
+				for {
+					select {
+					case l := <-ch:
+						dispatchLogMsg(l)
+					default:
+						logMu.Lock()
+						if logFile != nil {
+							_ = logFile.Close()
+							logFile = nil
+						}
+						logMy.Out = os.Stderr
+						logMu.Unlock()
+						return
 					}
-				case <-ctxLog.Done():
-					return
 				}
 			}
-		}()
-	}
-	return initLogFile()
+		}
+	}()
+	return err
 }
 
 func InitLogModule(dir, fileName string, day int, isInProduct bool, debugLv logrus.Level) error {
@@ -229,22 +240,41 @@ func InitLogModule(dir, fileName string, day int, isInProduct bool, debugLv logr
 
 // 关闭日志
 func CloseLogCtx() {
-	if ctxCancel != nil {
-		ctxCancel()
-		ctxCancel = nil
+	logMu.Lock()
+	cancel := ctxCancel
+	doneCh := chanLogDone
+	ctxCancel = nil
+	ctxLog = nil
+	chanLog = nil
+	chanLogDone = nil
+	logMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if doneCh != nil {
+		<-doneCh
 	}
 }
 
 func InitNoFile() {
-	//添加监听Hook
-	logMy.Hooks.Add(new(PrintHook))
+	//添加监听Hook（防止重复注册）
+	printHookOnce.Do(func() {
+		logMy.Hooks.Add(new(PrintHook))
+	})
 }
 
 func CheckDay() {
+	logMu.Lock()
+	ctx := ctxLog
+	ch := chanLog
+	logMu.Unlock()
+	if ctx == nil || ch == nil {
+		return
+	}
 	select {
-	case <-ctxLog.Done():
-	default:
-		chanLog <- &logLevelMsg{level: ChangeFile}
+	case ch <- &logLevelMsg{level: ChangeFile}:
+	case <-ctx.Done():
 	}
 }
 
@@ -254,14 +284,17 @@ func wrapFormat(format, file string, line int) string {
 }
 
 func toLog(lv logrus.Level, msg string) {
-	if ctxLog == nil {
+	logMu.Lock()
+	ctx := ctxLog
+	ch := chanLog
+	logMu.Unlock()
+	if ctx == nil || ch == nil {
 		return
 	}
 
 	select {
-	case <-ctxLog.Done():
-	default:
-		chanLog <- &logLevelMsg{level: lv, msg: msg}
+	case ch <- &logLevelMsg{level: lv, msg: msg}:
+	case <-ctx.Done():
 	}
 }
 

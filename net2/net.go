@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -115,12 +116,22 @@ type DataDecodeBase interface {
 	GetPackageLen([]byte) int
 }
 
+type clientRunState struct {
+	ctx        *Context
+	chanStop   chan struct{}
+	chanDone   chan struct{}
+	chanSendDB chan []byte
+	closeOnce  sync.Once
+	closed     atomic.Bool
+}
+
 type ClientBase struct {
 	Context *Context
 	Status  Status
 
 	chanStop   chan struct{}
 	chanSendDB chan []byte
+	run        atomic.Pointer[clientRunState]
 	//连接计数 //-1连接已关闭，0未连接，1已连接 大于1表示有发送数据占用着，暂时不能关闭
 	ConnectedRef int32
 	WaitClose    int32
@@ -171,92 +182,66 @@ func (c *ClientBase) Init(ddb DataDecodeBase, ttl, rTtl time.Duration, onSocket 
 }
 
 func (c *ClientBase) Shutdown() {
-	curConnect := atomic.LoadInt32(&c.ConnectedRef)
-	if curConnect == 0 || curConnect == -1 { //未连接或者已关闭
+	rs := c.run.Load()
+	if rs == nil {
 		return
 	}
 
-	c.SafeClose(true)
-
-	//等待关闭完成。。
-	for {
-		waitClose := atomic.LoadInt32(&c.WaitClose)
-		if waitClose == 2 { //已关闭
-			break
-		}
-		time.Sleep(time.Millisecond)
-	}
+	c.safeCloseRun(rs, true)
+	<-rs.chanDone
 }
 
 func (c *ClientBase) SafeClose(byLocalNotRemote bool) {
-	c.safeClose(byLocalNotRemote, false)
+	rs := c.run.Load()
+	if rs == nil {
+		return
+	}
+	c.safeCloseRun(rs, byLocalNotRemote)
 }
 
-func (c *ClientBase) safeClose(byLocalNotRemote bool, waitOnlyMe bool) {
-	//c.mutexConnect.Lock() //=》死锁 由于折返锁的原因，这里被死锁了  0_0!!
-	//defer c.mutexConnect.Unlock()
-	//mybase.D("SafeClose")
+func (c *ClientBase) safeCloseRun(rs *clientRunState, byLocalNotRemote bool) {
+	if rs == nil {
+		return
+	}
+	rs.closeOnce.Do(func() {
+		rs.closed.Store(true)
+		// 先解绑 run，防止 OnClose 中重入 Connect/Shutdown 或被池化复用时互相干扰
+		c.run.CompareAndSwap(rs, nil)
+		atomic.StoreInt32(&c.ConnectedRef, -1)
+		atomic.StoreInt32(&c.WaitClose, 1)
 
-	for {
-		swapped := atomic.CompareAndSwapInt32(&c.ConnectedRef, 1, -1)
-		if swapped { //如果允许关闭
-			break
-		} else {
-			//有人在等待关了吗？
-			if !waitOnlyMe {
-				waitOnlyMe = atomic.CompareAndSwapInt32(&c.WaitClose, 0, 1)
-				if !waitOnlyMe {
-					return
-				}
-			}
-
-			//已经关了吗？
-			if atomic.LoadInt32(&c.ConnectedRef) == -1 {
-				return
-			}
-
-			//fmt.Printf("session=%d SafeClose\n", c.SessionId())
-			go func() { //防止外面死锁。。。
-				time.Sleep(time.Second) //等待1 ms
-				c.safeClose(byLocalNotRemote, true)
-			}()
-			return
+		c.Status.ChangeStatus(StatusShutdown, nil)
+		close(rs.chanStop)
+		if rs.ctx != nil && rs.ctx.socket != nil {
+			_ = rs.ctx.socket.Close()
 		}
-	}
 
-	c.Status.ChangeStatus(StatusShutdown, nil)
-	err := c.Context.socket.Close()
-	if err != nil {
-		//mybase.E("Close error=%v", err.Error())
-	}
+		// 标记已经关闭完成
+		atomic.StoreInt32(&c.WaitClose, 2)
 
-	close(c.chanStop)
-	c.chanStop = nil
-	close(c.chanSendDB)
-
-	//mybase.D("SafeClose closed %d", atomic.LoadInt32(&c.isConnected))
-
-	c.safeSendOnClose(byLocalNotRemote) //如果需要回调，我们就回调一下。
-	c.Context.readDB.Reset()            //清空已读的buffer
-
-	//标记已经关闭完成
-	atomic.StoreInt32(&c.WaitClose, 2)
+		c.safeSendOnClose(rs.ctx, byLocalNotRemote) //如果需要回调，我们就回调一下。
+		close(rs.chanDone)
+	})
 }
 
 func (c *ClientBase) Send(buf []byte) bool {
-	//c.mutexConnect.Lock()
-	//defer c.mutexConnect.Unlock()
-	//mybase.D("Send buf 1")
-
-	defer atomic.AddInt32(&c.ConnectedRef, -1)    //安全的发送数据
-	if atomic.AddInt32(&c.ConnectedRef, 1) <= 1 { //如果当前是连接状态，这个数一定是大于1的。
+	rs := c.run.Load()
+	if rs == nil || rs.closed.Load() {
 		return false
 	}
 
-	//mybase.D("Send buf 2")
+	select {
+	case <-rs.chanStop:
+		return false
+	default:
+	}
 
-	c.chanSendDB <- buf
-	return true
+	select {
+	case rs.chanSendDB <- buf:
+		return true
+	case <-rs.chanStop:
+		return false
+	}
 }
 
 //实验二
@@ -329,36 +314,45 @@ func (c *ClientBase) CloseTimeout() {
 	c.Context.Con.SafeClose(false)
 }
 
-func (c *ClientBase) safeSendOnClose(byLocalNotRemote bool) {
+func (c *ClientBase) safeSendOnClose(ctx *Context, byLocalNotRemote bool) {
 	defer func() {
 		recover()
 	}()
 
+	if ctx == nil || ctx.OnSocket == nil {
+		return
+	}
 	//通知关闭，这里增加一个recover，防止崩溃
-	c.Context.OnSocket.OnClose(c.Context.Con, byLocalNotRemote) //如果需要回调，我们就回调一下。
+	ctx.OnSocket.OnClose(ctx.Con, byLocalNotRemote) //如果需要回调，我们就回调一下。
 }
 
 func (c *ClientBase) Reactor() {
-	if c.chanStop != nil {
+	if prev := c.run.Load(); prev != nil && !prev.closed.Load() {
 		panic("c.chanStop is still open,should call shutdown")
 	}
 
 	c.Status.Reset() //先清空之前的状态信息
 	c.Status.ChangeStatus(StatusNormal, nil)
 
-	//每次启动使用新的chan
-	c.chanStop = make(chan struct{})
-	c.chanSendDB = make(chan []byte)
+	// 每次启动使用新的生命周期状态和 chan；chanSendDB 不主动关闭，避免 send on closed channel panic
+	rs := &clientRunState{
+		ctx:        c.Context,
+		chanStop:   make(chan struct{}),
+		chanDone:   make(chan struct{}),
+		chanSendDB: make(chan []byte, 128),
+	}
+	c.chanStop = rs.chanStop
+	c.chanSendDB = rs.chanSendDB
 
-	//go c.sendRoutine() //发送协程：按顺序统一发送buff
-	//c.context这个成员变量赋新值的时候不会影响之前goroutine的环境
-	go sendRoutine(c.Context, c.chanStop, c.chanSendDB)
-	//接收协程:按顺序统一接收buff
-	go recvRoutine(c.Context, c.CloseWithErr, c.CloseTimeout)
-
-	//最后标记状态。
+	// 先标记状态再启动协程，避免 OnConnect 中立即 Send 失败
 	atomic.StoreInt32(&c.WaitClose, 0)
 	atomic.StoreInt32(&c.ConnectedRef, 1)
+	c.run.Store(rs)
+
+	//c.context这个成员变量赋新值的时候不会影响之前goroutine的环境
+	go sendRoutine(rs.ctx, rs.chanStop, rs.chanSendDB)
+	//接收协程:按顺序统一接收buff
+	go recvRoutine(rs.ctx, c.CloseWithErr, c.CloseTimeout)
 }
 
 /**
@@ -375,16 +369,14 @@ TODO: 注意：综上，在运行一个goroutine的时候并且这个对象如�
 func sendRoutine(ctx *Context, chanStop <-chan struct{}, chanSendDB <-chan []byte) {
 	for {
 		select {
-		case buf := <-chanSendDB:
-			//fmt.Printf("session=%d sendRoutine 1\n", c.SessionId())
-			//if c.Context.socket != nil {
-			//如果client本身再运行中，这时候重新Init可能会导致socket为nil，所以在Init中加了判断，先正常关闭后再用。
-			ctx.socket.sendEx(buf)
-			//}
-			//fmt.Printf("session=%d sendRoutine 2\n", c.SessionId())
 		case <-chanStop:
-			//close(c.chanSendDB) //这里是配合实验二
-			//fmt.Printf("session=%d sendRoutine end\n", c.SessionId())
+			return
+		default:
+		}
+		select {
+		case buf := <-chanSendDB:
+			ctx.socket.sendEx(buf)
+		case <-chanStop:
 			return
 		}
 	}
@@ -392,7 +384,11 @@ func sendRoutine(ctx *Context, chanStop <-chan struct{}, chanSendDB <-chan []byt
 
 func process(ctx *Context) error {
 	defer func() {
-		ctx.readDB = bytes.NewBuffer(ctx.readDB.Bytes()) //舍去已经读取的buffer，保留尚未读取的buffer
+		if ctx.readDB.Len() == 0 {
+			ctx.readDB.Reset()
+		} else if ctx.readDB.Cap() > 65536 && ctx.readDB.Len() < ctx.readDB.Cap()/2 {
+			ctx.readDB = bytes.NewBuffer(append([]byte(nil), ctx.readDB.Bytes()...)) //适时收缩缓冲区，避免每次读包都重新分配
+		}
 	}()
 
 	lenHead := ctx.dataDecoder.GetPackageHeadLen()

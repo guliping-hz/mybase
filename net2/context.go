@@ -3,10 +3,16 @@ package net2
 import (
 	"bytes"
 	"fmt"
-	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+var globalSessionSeq uint64
+
+func nextSessionId() uint64 {
+	return atomic.AddUint64(&globalSessionSeq, 1)
+}
 
 type Context struct {
 	Con      Conn     //连接对象
@@ -51,10 +57,14 @@ func (c *Context) Value(key any) any {
 }
 
 func (c *Context) SessionId() uint64 {
-	if c.sessionId == 0 {
-		c.sessionId, _ = strconv.ParseUint(fmt.Sprintf("%p", c), 0, 64)
+	if id := atomic.LoadUint64(&c.sessionId); id != 0 {
+		return id
 	}
-	return c.sessionId
+	id := nextSessionId()
+	if atomic.CompareAndSwapUint64(&c.sessionId, 0, id) {
+		return id
+	}
+	return atomic.LoadUint64(&c.sessionId)
 }
 
 func (c *Context) Set(key string, value any) {

@@ -3,7 +3,6 @@ package net2
 import (
 	"fmt"
 	"net"
-	"strconv"
 	"time"
 )
 
@@ -110,8 +109,8 @@ func (c *ClientSocket) ReConnect(addr string) error {
 // 支持复用
 func (c *ClientSocket) SetConnect(conn net.Conn) {
 	c.conn = conn
-	c.SessionIdU, _ = strconv.ParseUint(fmt.Sprintf("%p", conn), 0, 64)
-	c.UnionIdStr = fmt.Sprintf("0-%d", c.SessionId()) //本机会话，用0打头
+	c.SessionIdU = nextSessionId()
+	c.UnionIdStr = fmt.Sprintf("0-%d", c.SessionIdU) //本机会话，用0打头
 }
 
 func Agent(conn net.Conn, ttl time.Duration, rTtl time.Duration, OnSocket OnSocket, ddb DataDecodeBase, init AfterInit) *ClientSocket {

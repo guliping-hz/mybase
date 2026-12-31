@@ -8,44 +8,77 @@ import (
 	"reflect"
 )
 
+func cmdToInt32(cmd any) int32 {
+	switch v := cmd.(type) {
+	case int32:
+		return v
+	case int:
+		return int32(v)
+	case uint32:
+		return int32(v)
+	case int64:
+		return int32(v)
+	case uint64:
+		return int32(v)
+	}
+	if cmd == nil {
+		return 0
+	}
+	rv := reflect.ValueOf(cmd)
+	switch {
+	case rv.CanInt():
+		return int32(rv.Int())
+	case rv.CanUint():
+		return int32(rv.Uint())
+	default:
+		panic("cmd must be an integer type")
+	}
+}
+
 func PackSeqRet(cmd interface{}, seq, ret int32) *PackMsg {
 	return &PackMsg{
-		Cmd: int32(reflect.ValueOf(cmd).Int()),
+		Cmd: cmdToInt32(cmd),
 		Seq: seq,
 		Ret: ret,
 	}
 }
 
 func PackSeqData(cmd interface{}, seq int32, data proto.Message) *PackMsg {
-	bs, _ := proto.Marshal(data)
+	bs, err := proto.Marshal(data)
+	if err != nil {
+		mybase.E("Marshal fail err=%s", err.Error())
+	}
 	return &PackMsg{
-		Cmd:    int32(reflect.ValueOf(cmd).Int()),
+		Cmd:    cmdToInt32(cmd),
 		Seq:    seq,
 		Binary: bs,
 	}
 }
 
 func PackData(cmd interface{}, data proto.Message) *PackMsg {
-	bs, _ := proto.Marshal(data)
+	bs, err := proto.Marshal(data)
+	if err != nil {
+		mybase.E("Marshal fail err=%s", err.Error())
+	}
 	return &PackMsg{
-		Cmd:    int32(reflect.ValueOf(cmd).Int()),
+		Cmd:    cmdToInt32(cmd),
 		Binary: bs,
 	}
 }
 
 func PackSeqRetPackage(id interface{}, seq, ret int32) []byte {
 	content := PackSeqRet(id, seq, ret)
-	return PackProtoToPackage(content, int32(reflect.ValueOf(id).Int()))
+	return PackProtoToPackage(content, cmdToInt32(id))
 }
 
 func PackSeqPackage(id interface{}, seq int32, data proto.Message) []byte {
 	content := PackSeqData(id, seq, data)
-	return PackProtoToPackage(content, int32(reflect.ValueOf(id).Int()))
+	return PackProtoToPackage(content, cmdToInt32(id))
 }
 
 func PackPackage(id interface{}, data proto.Message) []byte {
 	content := PackData(id, data)
-	return PackProtoToPackage(content, int32(reflect.ValueOf(id).Int()))
+	return PackProtoToPackage(content, cmdToInt32(id))
 }
 
 func PackContentToPackage(bufContent []byte) []byte {

@@ -3,7 +3,6 @@ package net2
 import (
 	"fmt"
 	"net"
-	"strconv"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -41,7 +40,11 @@ func (c *ClientWSocket) sendEx(buffer []byte) {
 	//packageLen := binary.BigEndian.Uint16(buffer)
 	//util.D("send buffer %d==%d,buf=%x", n, packageLen, buffer)
 	if err != nil {
-		c.CloseWithErr(err, nil, true)
+		if CheckTimeout(err) {
+			c.CloseTimeout()
+		} else {
+			c.CloseWithErr(err, nil, true)
+		}
 		return
 	}
 }
@@ -89,8 +92,8 @@ func (c *ClientWSocket) ReConnect(addr string) error {
 // 支持复用
 func (c *ClientWSocket) SetConnect(conn *websocket.Conn) {
 	c.conn = conn
-	c.SessionIdU, _ = strconv.ParseUint(fmt.Sprintf("%p", conn), 0, 64)
-	c.UnionIdStr = fmt.Sprintf("0-%d", c.SessionId()) //本机会话，用0打头
+	c.SessionIdU = nextSessionId()
+	c.UnionIdStr = fmt.Sprintf("0-%d", c.SessionIdU) //本机会话，用0打头
 }
 
 // @msgType TextMessage or BinaryMessage

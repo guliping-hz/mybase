@@ -17,6 +17,10 @@ type HelpRedisFirewall interface {
 	RedisDel(key string) bool
 }
 
+type helpRedisFirewallReleaser interface {
+	RedisReleaseFireWall(key string)
+}
+
 var (
 	helpWall HelpRedisFirewall
 )
@@ -63,7 +67,7 @@ func CrossMidW(ctx *gin.Context) {
 		//接收客户端发送的origin （重要！）
 		ctx.Header("Access-Control-Allow-Origin", "*")
 		//服务器支持的所有跨域请求的方法
-		ctx.Header("Access-Control-Allow-Methods", "POST, GET, OPTIONS, PUT, DELETE,UPDATE")
+		ctx.Header("Access-Control-Allow-Methods", "POST, GET, OPTIONS, PUT, DELETE, PATCH")
 		//允许跨域设置可以返回其他字段，可以自定义字段
 		ctx.Header("Access-Control-Allow-Headers", "Authorization, Content-Length, X-CSRF-Token, Token,session")
 		w.Header().Add("Access-Control-Allow-Headers", "utc")
@@ -84,6 +88,7 @@ func CrossMidW(ctx *gin.Context) {
 	//允许类型校验
 	if method == http.MethodOptions {
 		ctx.AbortWithStatus(http.StatusNoContent)
+		return
 	}
 
 	ctx.Next()
@@ -119,7 +124,15 @@ func RedisLockMidW(ctx *gin.Context) {
 	ctx.Next()
 
 	//保护期结束
-	helpWall.RedisDel(key)
+	if limit > 1 {
+		if rel, ok := helpWall.(helpRedisFirewallReleaser); ok {
+			rel.RedisReleaseFireWall(key)
+		} else {
+			helpWall.RedisDel(key)
+		}
+	} else {
+		helpWall.RedisDel(key)
+	}
 }
 
 // 互斥请求。防止多线程请求

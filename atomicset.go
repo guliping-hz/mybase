@@ -55,6 +55,9 @@ func (a *AtomicSet) Remove(val any) {
 	defer a.mutex.Unlock()
 
 	if p, ok := a.set[val]; ok {
+		if a.cur == p {
+			a.cur = p.Next()
+		}
 		delete(a.set, val)
 		a.lst.Remove(p)
 	}
@@ -90,8 +93,8 @@ func (a *AtomicSet) Random() (any, bool) {
 }
 
 func (a *AtomicSet) Next() (any, bool) {
-	a.mutex.RLock()
-	defer a.mutex.RUnlock()
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
 
 	if a.lst.Len() == 0 { //已经取完了，，没有下一个了
 		return nil, false

@@ -37,9 +37,16 @@ func DingWarn(dingMsg *ReqDingMsg, secret string) (bool, string) {
 	builder := &strings.Builder{}
 	builder.WriteString(dingMsg.MsgDing)
 
-	phones := strings.Split(dingMsg.Phones, ",")
-	for i := range phones {
-		_, _ = fmt.Fprintf(builder, "\n@%s", phones[i])
+	phones := make([]string, 0)
+	if dingMsg.Phones != "" {
+		for _, p := range strings.Split(dingMsg.Phones, ",") {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			phones = append(phones, p)
+			_, _ = fmt.Fprintf(builder, "\n@%s", p)
+		}
 	}
 
 	var param = struct {
@@ -59,7 +66,7 @@ func DingWarn(dingMsg *ReqDingMsg, secret string) (bool, string) {
 
 	var sign, timeStamp string
 	if secret != "" {
-		timeStamp = strconv.FormatInt(time.Now().Unix()*1000, 10)
+		timeStamp = strconv.FormatInt(time.Now().UnixMilli(), 10)
 		plain := timeStamp + "\n" + secret
 		buf := HMACSHA256Buf([]byte(plain), []byte(secret))
 		sign = url.QueryEscape(base64.StdEncoding.EncodeToString(buf))
@@ -77,6 +84,12 @@ func DingWarn(dingMsg *ReqDingMsg, secret string) (bool, string) {
 	body, err := HttpPost(urlDD, string(buf), heads)
 	if err != nil {
 		return false, err.Error()
+	}
+	var dingResp struct {
+		ErrCode int `json:"errcode"`
+	}
+	if json.Unmarshal([]byte(body), &dingResp) == nil && dingResp.ErrCode != 0 {
+		return false, body
 	}
 	return true, body
 }

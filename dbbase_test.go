@@ -3,13 +3,14 @@ package mybase
 import (
 	"context"
 	"database/sql"
-	"github.com/bytedance/sonic"
-	"gorm.io/datatypes"
-	"gorm.io/gorm"
 	"os"
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/bytedance/sonic"
+	"gorm.io/datatypes"
+	"gorm.io/gorm"
 )
 
 func TestWrap(t *testing.T) {
@@ -120,7 +121,7 @@ func TestPatchCreate(t *testing.T) {
 	os.Setenv("redis_db", "0")
 
 	imp := new(DBMgrBase)
-	if err := imp.Init(context.Background(), 100, nil, "json", nil, &CoinLog{}); err != nil {
+	if err := imp.Init(context.Background(), 100, nil, "json", "", nil, &CoinLog{}); err != nil {
 		t.Error(err)
 		return
 	}

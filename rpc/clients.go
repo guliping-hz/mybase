@@ -3,9 +3,11 @@ package rpc
 import (
 	"container/ring"
 	"context"
+	"sync"
+
+	"github.com/guliping-hz/mybase"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
-	"sync"
 )
 
 type NewClientF func(*grpc.ClientConn) any
@@ -17,15 +19,16 @@ type ClientTarget struct {
 	//Pool *grpcpool.Pool
 }
 
-func (r *ClientTarget) startRPCClient(ctx context.Context, target string, newF NewClientF) {
+func (r *ClientTarget) startRPCClient(ctx context.Context, target string, newF NewClientF) error {
 	r.target = target
 
-	//r.Pool, _ = grpcpool.New(func() (*grpc.ClientConn, error) {
-	//	return grpc.DialContext(Ctx, target, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	//}, 5, 5, 0)
-
-	conn, _ := grpc.DialContext(ctx, target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := grpc.NewClient(target, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		mybase.E("grpc.NewClient target=%s err=%v", target, err)
+		return err
+	}
 	r.client, r.Conn = newF(conn), conn
+	return nil
 }
 
 type BalanceConnectPool struct {
@@ -45,6 +48,10 @@ func NewClients(ctx context.Context, targets []string, except *string, newF NewC
 	clients.Ctx = ctx
 	clients.Targets = targets
 
+	if poolCnt <= 0 {
+		return clients
+	}
+
 	for i := range targets {
 		if except != nil && *except == targets[i] {
 			continue
@@ -54,16 +61,19 @@ func NewClients(ctx context.Context, targets []string, except *string, newF NewC
 		pool := &BalanceConnectPool{}
 		for j := 0; j < poolCnt; j++ {
 			cli := new(ClientTarget)
-			cli.startRPCClient(ctx, targets[i], newF)
+			if err := cli.startRPCClient(ctx, targets[i], newF); err != nil {
+				continue
+			}
 
-			//pool.Clients[j] = cli
 			if pool.Clients == nil {
 				pool.Clients = &ring.Ring{Value: cli}
 			} else {
 				pool.Clients.Link(&ring.Ring{Value: cli})
 			}
 		}
-		clients.dict.Store(targets[i], pool)
+		if pool.Clients != nil {
+			clients.dict.Store(targets[i], pool)
+		}
 	}
 	return clients
 }
@@ -74,7 +84,7 @@ func (c *Clients) getCli(target string) *ClientTarget {
 		return nil //RPC定位失败
 	}
 	pool, ok := cliV.(*BalanceConnectPool)
-	if !ok || /*len(pool.Clients)*/ pool.Clients.Len() == 0 {
+	if !ok || pool.Clients == nil || pool.Clients.Len() == 0 {
 		return nil //RPC类型存储有问题。
 	}
 
@@ -109,16 +119,13 @@ func (c *Clients) GetClient(target string) (any, *grpc.ClientConn) {
 
 func (c *Clients) ShutDown() {
 	c.dict.Range(func(key, value any) bool {
-		if pool, ok := value.(*BalanceConnectPool); ok {
+		if pool, ok := value.(*BalanceConnectPool); ok && pool.Clients != nil {
 			pool.Clients.Do(func(v any) {
 				cli, _ := v.(*ClientTarget)
-				if cli != nil {
+				if cli != nil && cli.Conn != nil {
 					_ = cli.Conn.Close()
 				}
 			})
-			//for i := range pool.Clients {
-			//	pool.Clients[i].Conn.Close()
-			//}
 		}
 		return true
 	})

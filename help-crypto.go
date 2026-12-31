@@ -19,6 +19,10 @@ func Xor(buf []byte, key string) []byte {
 	keyBuf := []byte(key)
 	size := len(keyBuf)
 	result := make([]byte, len(buf))
+	if size == 0 {
+		copy(result, buf)
+		return result
+	}
 	for i := range buf {
 		result[i] = buf[i] ^ keyBuf[i%size]
 	}
@@ -64,9 +68,6 @@ func AESEncrypt(plantText, key []byte) ([]byte, error) {
 	plantText = PKCS7Padding(plantText, block.BlockSize())
 
 	iv := make([]byte, block.BlockSize())
-	for i := 0; i < len(key); i++ {
-		iv[i] = 0
-	}
 	blockModel := cipher.NewCBCEncrypter(block, iv)
 
 	ciphertext := make([]byte, len(plantText))
@@ -86,17 +87,30 @@ func AesDecrypt(crypted, key, iv []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(iv) != block.BlockSize() { //提前检查，防止NewCBCDecrypter中崩溃
+	blockSize := block.BlockSize()
+	if len(iv) != blockSize { //提前检查，防止NewCBCDecrypter中崩溃
 		return nil, fmt.Errorf("cipher.NewCBCDecrypter: IV length must equal block size")
 	}
-	blockMode := cipher.NewCBCDecrypter(block, iv)
 	dataLen := len(crypted)
+	if dataLen == 0 || dataLen%blockSize != 0 {
+		return nil, fmt.Errorf("cipher.NewCBCDecrypter: invalid ciphertext length %d", dataLen)
+	}
+	blockMode := cipher.NewCBCDecrypter(block, iv)
 	origData := make([]byte, dataLen)
 	blockMode.CryptBlocks(origData, crypted)
 	/*
 		@注意：有填充需要移除 末尾的数字表示填充的数量
 	*/
-	return origData[0 : dataLen-int(origData[dataLen-1])], nil
+	unpadding := int(origData[dataLen-1])
+	if unpadding == 0 || unpadding > blockSize || unpadding > dataLen {
+		return nil, fmt.Errorf("invalid pkcs7 padding")
+	}
+	for i := dataLen - unpadding; i < dataLen; i++ {
+		if int(origData[i]) != unpadding {
+			return nil, fmt.Errorf("invalid pkcs7 padding")
+		}
+	}
+	return origData[:dataLen-unpadding], nil
 }
 
 //func AESDecrypt(ciphertext, keyBytes []byte) ([]byte, error) {
@@ -126,7 +140,10 @@ func AesDecrypt(crypted, key, iv []byte) ([]byte, error) {
 */
 
 func AESGCMEncrypt(key, plaintext string) (cipherbyte []byte, err error) {
-	keybyte, _ := hex.DecodeString(key)
+	keybyte, err := hex.DecodeString(key)
+	if err != nil {
+		return nil, err
+	}
 	plainbyte := []byte(plaintext)
 	block, err := aes.NewCipher(keybyte)
 	if err != nil {
@@ -156,7 +173,10 @@ func AESGCMEncrypt(key, plaintext string) (cipherbyte []byte, err error) {
    plaintext：解密后的字符串
 */
 func AESGCMDecrypter(key string, cipherbyte []byte) (plaintext string, err error) {
-	keybyte, _ := hex.DecodeString(key) //转换成16字节。
+	keybyte, err := hex.DecodeString(key) //转换成16字节。
+	if err != nil {
+		return "", err
+	}
 	block, err := aes.NewCipher(keybyte)
 	if err != nil {
 		return
@@ -167,8 +187,12 @@ func AESGCMDecrypter(key string, cipherbyte []byte) (plaintext string, err error
 		return
 	}
 
-	nonce := cipherbyte[:aesgcm.NonceSize()] //nonce在密文的前面，我们把它取出来。
-	cipherByte1 := cipherbyte[aesgcm.NonceSize():]
+	nonceSize := aesgcm.NonceSize()
+	if len(cipherbyte) < nonceSize {
+		return "", fmt.Errorf("ciphertext too short")
+	}
+	nonce := cipherbyte[:nonceSize] //nonce在密文的前面，我们把它取出来。
+	cipherByte1 := cipherbyte[nonceSize:]
 	plainbyte, err := aesgcm.Open(nil, nonce, cipherByte1, nil)
 	if err != nil {
 		return
